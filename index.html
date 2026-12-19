@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hedged LLM Request Simulator (demo data)</title>
+<style>
+  :root { --bg:#0b0b0d; --panel:#141418; --line:#2a2720; --text:#ece8df; --muted:#9d978a; --gold:#e0b354; --grey:#6f6a60; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif; }
+  main { max-width:820px; margin:0 auto; padding:28px 16px 40px; }
+  h1 { margin:0 0 6px; font-size:clamp(1.5rem,5vw,2.1rem); color:var(--gold); line-height:1.2; }
+  h2 { margin:0 0 14px; font-size:1.05rem; }
+  p { margin:0 0 14px; }
+  .badge { display:inline-block; border:1px solid var(--gold); color:var(--gold); border-radius:999px; padding:3px 12px; font-size:.8rem; margin-bottom:16px; }
+  .panel, .card { background:var(--panel); border:1px solid var(--line); border-radius:12px; }
+  .panel { padding:18px; margin-bottom:16px; }
+  .control { margin-bottom:16px; }
+  .control label { display:flex; justify-content:space-between; gap:12px; margin-bottom:6px; }
+  output { color:var(--gold); font-weight:600; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  input[type=range] { width:100%; accent-color:var(--gold); height:28px; margin:0; }
+  .check { display:flex; gap:10px; align-items:flex-start; margin-bottom:16px; cursor:pointer; }
+  .check input { width:20px; height:20px; margin:2px 0 0; accent-color:var(--gold); flex:none; }
+  button { background:var(--gold); color:#17130a; border:0; border-radius:8px; padding:11px 22px; font:inherit; font-weight:700; cursor:pointer; }
+  button:hover { filter:brightness(1.1); }
+  button:focus-visible, input:focus-visible { outline:2px solid var(--gold); outline-offset:3px; }
+  #status { display:block; margin-top:10px; color:var(--muted); font-size:.85rem; }
+  .cards { display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin-bottom:16px; }
+  .card { padding:14px; }
+  .card span { display:block; color:var(--muted); font-size:.82rem; min-height:2.6em; line-height:1.3; }
+  .card strong { display:block; font-size:1.7rem; color:var(--gold); font-variant-numeric:tabular-nums; }
+  .card small { color:var(--muted); font-size:.72rem; }
+  .row { display:grid; grid-template-columns:120px 1fr 70px; gap:10px; align-items:center; margin-bottom:10px; font-size:.9rem; }
+  .track { background:#1f1e23; border-radius:6px; height:22px; overflow:hidden; }
+  .fill { height:100%; width:0; border-radius:6px; transition:width .25s; }
+  #barNo { background:var(--grey); }
+  #barYes { background:var(--gold); }
+  .row b { text-align:right; font-variant-numeric:tabular-nums; }
+  .note { color:var(--muted); font-size:.85rem; margin:0; }
+  @media (max-width:640px) {
+    .cards { grid-template-columns:repeat(2,1fr); }
+    .row { grid-template-columns:1fr auto; gap:4px 10px; }
+    .row .track { grid-column:1 / -1; grid-row:2; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>Hedged LLM Request Simulator</h1>
+  <div class="badge">Demo simulation data, not live API measurements</div>
+  <p>A <b>hedged request</b> is a way to cut tail latency: you send a request, and if no first token has arrived after a set delay, you send a second copy of the same request and use whichever answers first. Most calls finish before the delay and cost nothing extra. The slow ones get a second chance, unless whatever stalled the first copy stalls the second one too.</p>
+
+  <section class="panel" aria-label="Controls">
+    <div class="control">
+      <label for="delay">Hedge delay <output id="delayOut" for="delay"></output></label>
+      <input type="range" id="delay" min="0.5" max="4" step="0.1" value="2.0">
+    </div>
+    <div class="control">
+      <label for="stall">Stall rate <output id="stallOut" for="stall"></output></label>
+      <input type="range" id="stall" min="0" max="10" step="0.1" value="2">
+    </div>
+    <label class="check">
+      <input type="checkbox" id="corr">
+      <span>Correlated stalls: when the first copy stalls, the second copy stalls too</span>
+    </label>
+    <button type="button" id="run">Run simulation</button>
+    <span id="status" role="status"></span>
+  </section>
+
+  <section class="cards" aria-label="Simulated results">
+    <div class="card"><span>p50 wait (with hedging)</span><strong id="p50">–</strong><small>simulated</small></div>
+    <div class="card"><span>p99 wait without hedging</span><strong id="p99no">–</strong><small>simulated</small></div>
+    <div class="card"><span>p99 wait with hedging</span><strong id="p99yes">–</strong><small>simulated</small></div>
+    <div class="card"><span>Extra copies sent</span><strong id="extra">–</strong><small>simulated, % of calls</small></div>
+  </section>
+
+  <section class="panel">
+    <h2>p99 wait to first token (simulated)</h2>
+    <div class="row"><span>Without hedging</span><div class="track"><div class="fill" id="barNo"></div></div><b id="barNoVal"></b></div>
+    <div class="row"><span>With hedging</span><div class="track"><div class="fill" id="barYes"></div></div><b id="barYesVal"></b></div>
+    <p class="note" id="summary"></p>
+  </section>
+
+  <p class="note">Model assumptions (invented for this demo): normal time to first token is lognormal with a 0.8 s median; a stalled call adds a uniform 10 to 30 s; without correlation, each copy stalls independently. A call counts as an extra copy when the first one has not answered by the hedge delay.</p>
+</main>
+
+<script>
+(function () {
+  "use strict";
+  var CALLS = 20000, SEED = 42;
+  var $ = function (id) { return document.getElementById(id); };
+
+  // mulberry32: small seeded PRNG
+  function prng(seed) {
+    return function () {
+      seed = (seed + 0x6D2B79F5) | 0;
+      var t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // All randomness is drawn per call up front, so moving a control changes
+  // only that setting, never the underlying set of simulated calls.
+  function drawCalls() {
+    var rand = prng(SEED);
+    function latency() {
+      // Box-Muller normal -> lognormal
+      var z = Math.sqrt(-2 * Math.log(1 - rand())) * Math.cos(2 * Math.PI * rand());
+      return 0.8 * Math.exp(0.35 * z);
+    }
+    var calls = [];
+    for (var i = 0; i < CALLS; i++) {
+      calls.push({
+        base1: latency(), base2: latency(),
+        roll1: rand(), roll2: rand(),
+        extra1: 10 + 20 * rand(), extra2: 10 + 20 * rand()
+      });
+    }
+    return calls;
+  }
+
+  // Nearest-rank percentile on a sorted typed array
+  function percentile(sorted, p) {
+    return sorted[Math.ceil(p / 100 * sorted.length) - 1];
+  }
+
+  function simulate(calls, delay, stallRate, correlated) {
+    var plain = new Float64Array(calls.length), hedged = new Float64Array(calls.length), copies = 0;
+    for (var i = 0; i < calls.length; i++) {
+      var c = calls[i];
+      var stalled1 = c.roll1 < stallRate;
+      var stalled2 = correlated ? stalled1 : c.roll2 < stallRate;
+      var first = c.base1 + (stalled1 ? c.extra1 : 0);
+      var second = c.base2 + (stalled2 ? c.extra2 : 0);
+      plain[i] = first;
+      if (first > delay) { copies++; hedged[i] = Math.min(first, delay + second); }
+      else hedged[i] = first;
+    }
+    plain.sort(); hedged.sort();
+    return {
+      p50: percentile(hedged, 50),
+      p99no: percentile(plain, 99),
+      p99yes: percentile(hedged, 99),
+      extra: 100 * copies / calls.length
+    };
+  }
+
+  var calls = drawCalls(), runs = 0;
+  function sec(v) { return v.toFixed(2) + " s"; }
+
+  function update() {
+    var delay = Number($("delay").value), stall = Number($("stall").value), corr = $("corr").checked;
+    $("delayOut").textContent = delay.toFixed(1) + " s";
+    $("stallOut").textContent = stall.toFixed(1) + " %";
+    var r = simulate(calls, delay, stall / 100, corr);
+    $("p50").textContent = sec(r.p50);
+    $("p99no").textContent = sec(r.p99no);
+    $("p99yes").textContent = sec(r.p99yes);
+    $("extra").textContent = r.extra.toFixed(1) + "%";
+    var max = Math.max(r.p99no, r.p99yes);
+    $("barNo").style.width = (100 * r.p99no / max) + "%";
+    $("barYes").style.width = (100 * r.p99yes / max) + "%";
+    $("barNoVal").textContent = sec(r.p99no);
+    $("barYesVal").textContent = sec(r.p99yes);
+    var saved = r.p99no - r.p99yes;
+    $("summary").textContent = saved < 0.005
+      ? "In this simulation, hedging does not change p99 at these settings."
+      : "In this simulation, hedging lowers p99 by " + sec(saved) + " (" + Math.round(100 * saved / r.p99no) + "%).";
+    $("status").textContent = CALLS.toLocaleString("en-US") + " simulated calls, seed " + SEED +
+      (runs ? ". Run " + runs + " complete (same seed, same results)." : ". Updates as you change controls.");
+  }
+
+  ["delay", "stall", "corr"].forEach(function (id) { $(id).addEventListener("input", update); });
+  $("run").addEventListener("click", function () {
+    runs++;
+    calls = drawCalls();
+    update();
+  });
+  update();
+})();
+</script>
+</body>
+</html>
